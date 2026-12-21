@@ -229,6 +229,14 @@ class ReplyOutcome:
     # ``credential_org`` attachment Claude Code records before a request;
     # "" when none was recorded.
     org_uuid: str = ""
+    # The live sign-in isn't this session's owner: a synthetic, never-sent
+    # record (``apiError: "stored_login_refused"``, ``apiErrorParams.refusal:
+    # "session_owner_profile"``), the client-side counterpart of the
+    # VS Code "Nothing was sent: This session can't continue on your current
+    # sign-in" dialog (measured Claude Code 2.1.353, 2026-12-20). Unlike
+    # ``account_refused``, the fix is never "try a different account" -- it
+    # is "land back on the one that owns this session" (``record.identity``).
+    wrong_owner: bool = False
 
 
 def reply_outcome(
@@ -241,7 +249,10 @@ def reply_outcome(
     subscription answers 403 ``oauth_org_not_allowed``) ends in an API error
     that is no usage-limit stop, so no hook re-arms it: the session just sits
     there. Telling that apart from real output is what keeps a failed
-    continue from being reported as "resumed".
+    continue from being reported as "resumed". The same is true, for a
+    different reason, when the live sign-in is simply not who this session
+    belongs to: Claude Code never sends the request and records a synthetic
+    ``stored_login_refused`` / ``session_owner_profile`` refusal instead.
     """
     try:
         records = _tail_records(Path(path), tail_bytes)
@@ -276,7 +287,195 @@ def reply_outcome(
             text=_text_of(record).strip(),
             account_refused=record.get("apiErrorStatus") in (401, 403),
             org_uuid=org_uuid,
+            wrong_owner=_is_wrong_owner(record),
         )
+    return None
+
+
+@dataclass(frozen=True)
+class SessionOwner:
+    """The account a session belongs to: the last ``session-owner`` record.
+
+    Claude Code 2.1.353 re-appends it with the session's metadata before each
+    request. A record carrying ``via`` (``"login"``) is enforced: another
+    sign-in can't continue the session in place (measured 2026-12-20; one
+    without ``via`` from an older session still continued).
+    """
+
+    org_uuid: str
+    account_uuid: str = ""
+    via: str | None = None
+
+
+def _is_wrong_owner(record: dict) -> bool:
+    params = record.get("apiErrorParams")
+    refusal = params.get("refusal") if isinstance(params, dict) else None
+    return record.get("apiError") == "stored_login_refused" and refusal == "session_owner_profile"
+
+
+def session_owner(path: Path | str, tail_bytes: int = TAIL_BYTES) -> SessionOwner | None:
+    """The session's owner, from the transcript's last ``session-owner``
+    record; ``None`` when none is recorded (or the file can't be read)."""
+    try:
+        records = _tail_records(Path(path), tail_bytes)
+    except OSError:
+        return None
+    for record in reversed(records):
+        org = record.get("organizationUuid")
+        if record.get("type") == "session-owner" and isinstance(org, str) and org:
+            account = record.get("accountUuid")
+            via = record.get("via")
+            return SessionOwner(
+                org_uuid=org,
+                account_uuid=account if isinstance(account, str) else "",
+                via=via if isinstance(via, str) else None,
+            )
+    return None
+
+
+def last_model(path: Path | str, tail_bytes: int = TAIL_BYTES) -> str | None:
+    """The model of the session's last real (non-synthetic) answer."""
+    try:
+        records = _tail_records(Path(path), tail_bytes)
+    except OSError:
+        return None
+    for record in reversed(records):
+        if record.get("type") != "assistant" or record.get("isSidechain"):
+            continue
+        message = record.get("message")
+        model = message.get("model") if isinstance(message, dict) else None
+        if isinstance(model, str) and model and model != "<synthetic>":
+            return model
+    return None
+
+
+def session_title(path: Path | str, tail_bytes: int = TAIL_BYTES) -> str | None:
+    """The session's name: its last custom title (``/rename``), else the
+    title Claude Code generated for it."""
+    try:
+        records = _tail_records(Path(path), tail_bytes)
+    except OSError:
+        return None
+    generated = None
+    for record in reversed(records):
+        if record.get("type") == "custom-title" and isinstance(record.get("customTitle"), str):
+            return record["customTitle"].strip() or None
+        if generated is None and record.get("type") == "ai-title":
+            title = record.get("aiTitle")
+            generated = title.strip() if isinstance(title, str) and title.strip() else None
+    return generated
+
+
+def last_answer_uuid(path: Path | str, tail_bytes: int = TAIL_BYTES) -> str | None:
+    """The uuid of the session's last real answer: where its conversation
+    stands. Refusals and other synthetic records don't move it, so a session
+    refused several times at one point keeps one anchor."""
+    try:
+        records = _tail_records(Path(path), tail_bytes)
+    except OSError:
+        return None
+    for record in reversed(records):
+        if (
+            _is_turn_record(record)
+            and record.get("type") == "assistant"
+            and not record.get("isApiErrorMessage")
+            and isinstance(record.get("uuid"), str)
+        ):
+            return record["uuid"]
+    return None
+
+
+def copied_from(path: Path | str, head_bytes: int = 256 * 1024) -> set[str]:
+    """Session ids this transcript was copied from: ``derived-from`` entries
+    with ``via: "fork"`` (Claude Code 2.1.353), or ``forkedFrom`` on its
+    records (earlier copies, and the extension's "Continue in a copy")."""
+    found: set[str] = set()
+    try:
+        with Path(path).open("rb") as fh:
+            data = fh.read(head_bytes)
+    except OSError:
+        return found
+    for raw in data.split(b"\n"):
+        if b"derived-from" not in raw and b"forkedFrom" not in raw:
+            continue
+        try:
+            record = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        sessions = record.get("sessions") if record.get("type") == "derived-from" else None
+        for entry in sessions if isinstance(sessions, list) else ():
+            if isinstance(entry, dict) and entry.get("via") == "fork":
+                if isinstance(entry.get("id"), str):
+                    found.add(entry["id"])
+        forked = record.get("forkedFrom")
+        if isinstance(forked, dict) and isinstance(forked.get("sessionId"), str):
+            found.add(forked["sessionId"])
+    return found
+
+
+def prompt_recorded_at(
+    path: Path | str, text: str, since: float, tail_bytes: int = TAIL_BYTES
+) -> float | None:
+    """When the session recorded a typed prompt: the last main-chain user
+    turn at or after ``since`` whose text is ``text``. Falls back to the last
+    turn a human typed when no text matches (Claude Code may store a prompt
+    with its pasted blocks expanded). ``None`` while neither is there."""
+    try:
+        records = _tail_records(Path(path), tail_bytes)
+    except OSError:
+        return None
+    wanted = text.strip()
+    exact = human = None
+    for record in records:
+        if record.get("type") != "user" or not _is_turn_record(record):
+            continue
+        ts = _epoch(record.get("timestamp"))
+        if ts is None or ts < since:
+            continue
+        if wanted and _text_of(record).strip() == wanted:
+            exact = ts
+        if _is_human_prompt(record):
+            human = ts
+    return exact if exact is not None else human
+
+
+@dataclass(frozen=True)
+class Answer:
+    """The first main-chain answer recorded after a moment."""
+
+    uuid: str
+    at: float
+    wrong_owner: bool  # refused: the live sign-in isn't the session's owner
+    error: str = ""  # another API error, when not ok and not wrong_owner
+
+    @property
+    def ok(self) -> bool:
+        return not self.wrong_owner and not self.error
+
+
+def answer_since(path: Path | str, since: float, tail_bytes: int = TAIL_BYTES) -> Answer | None:
+    """The first main-chain assistant record at or after ``since``; ``None``
+    while there is none. Tells a prompt that went through from one Claude
+    Code refused to send (the hook that saw the prompt can't know yet)."""
+    try:
+        records = _tail_records(Path(path), tail_bytes)
+    except OSError:
+        return None
+    for record in records:
+        if record.get("type") != "assistant" or record.get("isSidechain"):
+            continue
+        ts = _epoch(record.get("timestamp"))
+        if ts is None or ts < since:
+            continue
+        uuid = str(record.get("uuid") or "")
+        if not record.get("isApiErrorMessage") or usage_limit_stall(record) is not None:
+            return Answer(uuid=uuid, at=ts, wrong_owner=False)
+        if _is_wrong_owner(record):
+            return Answer(uuid=uuid, at=ts, wrong_owner=True)
+        error = record.get("error") or record.get("apiError") or "api-error"
+        return Answer(uuid=uuid, at=ts, wrong_owner=False, error=str(error))
     return None
 
 

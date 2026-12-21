@@ -98,6 +98,9 @@ SESSION_GONE = "session-gone"
 MOVED_ON = "moved-on"  # carried on without us: the user, or a built-in auto-continue
 TIMED_OUT = "timed-out"
 CANCELLED = "cancelled"  # `cswap resume cancel`: the user said not to continue it
+# Carried on in a copy owned by the active account (``resume_copy``): Claude
+# Code won't continue the session itself on any account but its own.
+COPIED = "copied"
 
 # A stopped session is "idle", or "waiting" while a limit dialog is open
 # (terminal UI); delivery additionally requires the transcript to end on the
@@ -190,6 +193,13 @@ class ResumeRecord:
     # live login is a different one before trying again.
     refused_email: str | None = None
     refused_org: str | None = None
+    # The last continue was refused as a wrong-owner session
+    # (``stored_login_refused``/``session_owner_profile``): unlike
+    # ``refused_email``/``refused_org``, the remedy is the opposite -- wait
+    # until the live login matches ``identity`` again, not until it differs.
+    needs_owner: bool = False
+    # The copy that carries the session on (state ``copied``).
+    copy_session_id: str | None = None
 
     @property
     def identity(self) -> tuple[str, str] | None:
@@ -593,6 +603,14 @@ def evaluate(
     if refused is not None and live.identity == refused:
         # Continuing on it again would only be refused again, reset or not.
         return Readiness(False, f"waiting-for-another-account ({refused[0]} refused the continue)")
+    if record.needs_owner and live.identity != record.identity:
+        # The opposite remedy from `refused` above: this session continues
+        # on nothing but the account it belongs to, so a switch to anyone
+        # else would only be refused again too.
+        owner = record.identity_email or "another account"
+        return Readiness(
+            False, f"waiting-for-owner ({owner} is the only account this session continues on)"
+        )
     reset_due = record.resets_at + settings.slack_seconds if record.resets_at else None
     if reset_due is not None and now >= reset_due:
         return Readiness(True, "limit-reset", 0.0)
@@ -649,6 +667,7 @@ def note_stall(
         updated_at=now,
         refused_email=None,  # a new stop is a new situation
         refused_org=None,
+        needs_owner=False,
     )
     if consecutive >= settings.max_consecutive:
         return replace(
@@ -700,6 +719,12 @@ def arm(
             if stall.uuid == prev.stall_uuid:
                 outcome = "gave-up"
                 return None
+        if prev is not None and prev.state == COPIED:
+            if stall is None or stall.uuid == prev.stall_uuid:
+                # Carried on in a copy: the original can't send on this
+                # account, so arming it again would only copy it again.
+                outcome = "copied"
+                return None
         if (
             prev is not None
             and prev.state == MOVED_ON
@@ -730,6 +755,7 @@ def arm(
             updated_at=now,
             refused_email=base.refused_email if base else None,
             refused_org=base.refused_org if base else None,
+            needs_owner=base.needs_owner if base else False,
         )
         if stall is not None and stall.uuid != record.stall_uuid:
             record = note_stall(record, stall, state, settings, identity, now)
@@ -773,16 +799,21 @@ def windows_spawn_flags(breakaway: bool = True) -> int:
 
 
 def spawn_waiter(session_id: str) -> None:
-    """Start ``cswap resume wait`` in the background, outliving the hook.
+    """Start ``cswap resume wait`` in the background, outliving the hook."""
+    spawn_background(["resume", "wait", session_id])
+
+
+def spawn_background(args: list[str]) -> None:
+    """Start ``cswap <args>`` in the background, outliving the hook.
 
     Its own process group (and, when the job allows it, out of the hook's job
     object), so the hook returns at once and nothing that tears the hook's
-    process tree down takes the waiter along; no inherited stdio so it never
+    process tree down takes the process along; no inherited stdio so it never
     holds Claude Code's hook pipes open; never a visible window
     (:func:`windows_spawn_flags`). It inherits the environment, which carries
     the session's own-child inbox token.
     """
-    cmd = [sys.executable, "-m", "claude_swap", "resume", "wait", session_id]
+    cmd = [sys.executable, "-m", "claude_swap", *args]
     kwargs: dict = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -907,9 +938,12 @@ class Waiter:
         live_context: Callable[[ResumeRecord], LiveContext] | None = None,
         on_resumed: Callable[[str, str], None] | None = None,
         on_gave_up: Callable[[str, str], None] | None = None,
+        on_copied: Callable[[str, str], None] | None = None,
+        carrier: object | None = None,
     ):
         # on_gave_up(session, detail) is the "needs you" channel: the loop
         # guard tripping, a held (stale) session, or an undelivered message.
+        # on_copied(session, detail): carried on in a copy (resume_copy).
         self.backup_root = backup_root
         self.session_id = session_id
         self.env = os.environ if env is None else env
@@ -918,8 +952,12 @@ class Waiter:
         self.live_context = live_context or self._default_live_context
         self.on_resumed = on_resumed
         self.on_gave_up = on_gave_up
+        self.on_copied = on_copied
         self.settings = load_resume_settings(backup_root)
         self._switcher: ClaudeAccountSwitcher | None = None
+        self._carrier = carrier
+        self._next_copy_try = 0.0
+        self._copy_blocked: str | None = None  # a lasting reason, said once
 
     # -- observations ------------------------------------------------------
 
@@ -997,6 +1035,11 @@ class Waiter:
                         self.on_gave_up(_session_label(record, session), record.detail)
                     return record.state
 
+            if record.needs_owner and stall is not None and not record.rehearsal:
+                copied = self._try_copy(record, session, now)
+                if copied is not None:
+                    return copied
+
             forced = force_flag(self.backup_root, self.session_id).exists()
             if stall is None:
                 readiness = Readiness(False, "waiting-for-the-stop", SLICE_S * 5)
@@ -1027,6 +1070,75 @@ class Waiter:
                 last_detail = readiness.reason
                 self._set_detail(readiness.reason)
             self._sleep_watching_flag(readiness.wait_s)
+
+    def _try_copy(self, record: ResumeRecord, session: ClaudeSession, now: float) -> str | None:
+        """The continue was refused as the wrong account: carry the session on
+        in a copy on the live one (``resume.autoCopy``). ``None`` keeps
+        waiting -- for a later try, or for the owner account to come back."""
+        if not self.settings.auto_copy or now < self._next_copy_try:
+            return None
+        if self._copy_blocked is not None:
+            return None
+        live = read_identity(record.global_config_path)
+        if live is not None and live == record.identity:
+            return None  # its own account is back: the plain continue works
+        from claude_swap import resume_copy
+
+        carrier = self._carrier or resume_copy.Carrier(
+            self.backup_root,
+            config_home=Path(record.config_home),
+            global_config=Path(record.global_config_path),
+            env=self.env,
+            clock=self.clock,
+            sleep=self.sleep,
+        )
+        self._carrier = carrier
+        self._next_copy_try = now + POLL_S * 2
+        result = carrier.carry_on(  # type: ignore[attr-defined]
+            self.session_id,
+            record.transcript_path,
+            record.cwd or session.cwd,
+            label=_session_label(record, session),
+            version=session.version,
+        )
+        label = _session_label(record, session)
+        if result.ok:
+            resume_copy.mark_copied(
+                self.backup_root,
+                self.session_id,
+                result,
+                transcript=record.transcript_path,
+                config_home=Path(record.config_home),
+                global_config=Path(record.global_config_path),
+                cwd=record.cwd,
+                now=self.clock(),
+            )
+            _logger.info(
+                "auto-continue: session %s carried on in copy %s (%s)",
+                self.session_id[:8],
+                (result.copy_id or "")[:8],
+                result.detail,
+            )
+            if self.on_copied and self.settings.notify and not result.already:
+                self.on_copied(label, f"it went on in “{result.name}”")
+            return COPIED
+        _logger.warning(
+            "auto-continue: couldn't carry session %s on in a copy: %s",
+            self.session_id[:8],
+            result.detail,
+        )
+        if result.transient:
+            self._set_detail(f"waiting to carry it on in a copy: {result.detail}")
+            return None
+        # A lasting reason (a team account, no Claude Code to run): say so
+        # once, then wait for the owner account like before.
+        self._copy_blocked = result.detail
+        if self.on_gave_up and self.settings.notify:
+            owner = record.identity_email or "its own account"
+            self.on_gave_up(
+                label, f"not carried on in a copy ({result.detail}); waiting for {owner}"
+            )
+        return None
 
     def _note(
         self, record: ResumeRecord, stall: tx.Stall, state: tx.TranscriptState, now: float
@@ -1179,10 +1291,12 @@ class Waiter:
         landed on a slot whose subscription had lapsed, got 403, and was
         logged as resumed while the session sat stopped).
 
-        The session is still stopped, so the record waits again: after an
-        account refusal, until the live login is a different account; after
-        anything else, for another try. Each failure counts toward
-        ``resume.maxConsecutive``. A rehearsal just reports it."""
+        The session is still stopped, so the record waits again: after a
+        wrong-owner refusal, until the live login matches the account the
+        session was on at the stop; after an account refusal, until the live
+        login is a different account; after anything else, for another try.
+        Each failure counts toward ``resume.maxConsecutive``. A rehearsal
+        just reports it."""
         identity = read_identity(record.global_config_path) if reply.account_refused else None
         if identity and reply.org_uuid and identity[1] and identity[1] != reply.org_uuid:
             # The refused request ran under another organization: an old
@@ -1190,7 +1304,18 @@ class Waiter:
             # The live login is untried, so don't hold the session off it.
             identity = None
         where = f" on {identity[0]}" if identity else ""
-        if identity:
+        if reply.wrong_owner:
+            # The opposite remedy from the branches below: this session
+            # continues on nothing but the one account it belongs to
+            # (found 2026-12-20: Claude Code 2.1.353 refuses a continue from
+            # any other sign-in with ``stored_login_refused`` /
+            # ``session_owner_profile`` and sends nothing).
+            owner = record.identity_email or "another account"
+            detail = (
+                f"the continue was refused ({reply.error}): this session only "
+                f"continues on {owner}; waiting for cswap auto to land there again"
+            )
+        elif identity:
             detail = (
                 f"the continue was refused{where} ({reply.error}); waiting for "
                 "cswap auto to switch to a working account"
@@ -1214,6 +1339,7 @@ class Waiter:
                 resumed_stall_uuid=None,  # the stop was not handled after all
                 refused_email=identity[0] if identity else None,
                 refused_org=identity[1] if identity else None,
+                needs_owner=reply.wrong_owner,
                 updated_at=now,
             )
             if record.rehearsal:
@@ -1224,12 +1350,14 @@ class Waiter:
                     f"{reply.error}{where}: {reply.text}",
                 )
             if consecutive >= max_consecutive:
-                return replace(
-                    updated,
-                    state=GAVE_UP,
-                    detail=f"{reply.error}{where} after {consecutive} automatic "
-                    "continues in a row; type 'continue' there",
+                give_up_detail = (
+                    f"{reply.error}: only {owner} can continue this session; "
+                    "sign in as it there, or run /fork to keep your current one"
+                    if reply.wrong_owner
+                    else f"{reply.error}{where} after {consecutive} automatic "
+                    "continues in a row; type 'continue' there"
                 )
+                return replace(updated, state=GAVE_UP, detail=give_up_detail)
             return updated
 
         updated = mutate_record(self.backup_root, self.session_id, mutator)
@@ -1244,7 +1372,12 @@ class Waiter:
             updated.state,
         )
         # A plain retry is quiet; holding off an account, or giving up, is news.
-        needs_you = updated.state != WAITING or identity is not None
+        # A wrong-owner refusal is news unless a copy is about to carry the
+        # session on (the next round of the loop makes it).
+        copying = reply.wrong_owner and self.settings.auto_copy and not record.rehearsal
+        needs_you = (
+            updated.state != WAITING or identity is not None or (reply.wrong_owner and not copying)
+        )
         if needs_you and self.on_gave_up and self.settings.notify:
             self.on_gave_up(_session_label(record, session), updated.detail)
         return RETRY if updated.state == WAITING else updated.state
